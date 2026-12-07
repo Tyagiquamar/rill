@@ -38,12 +38,14 @@ func NewBoundedCircularBuffer[T any](capacity int, maxSize int64) *BoundedCircul
 }
 
 // Push adds an item to the buffer, dropping oldest items until there is enough space for it.
-// It returns the dropped items in oldest-to-newest order, or nil if nothing was dropped.
-func (cb *BoundedCircularBuffer[T]) Push(item Item[T]) []Item[T] {
-	var dropped []Item[T]
+// If onEvicted is not nil, it is called for each dropped item in oldest-to-newest order.
+// Passing nil avoids allocating a slice to collect the dropped items.
+func (cb *BoundedCircularBuffer[T]) Push(item Item[T], onEvicted func(item Item[T])) {
 	// Drop items from the head until there's enough space for the new item
 	for cb.count > 0 && (cb.count == cb.capacity || int64(item.Size)+cb.currentSize > cb.maxSize) {
-		dropped = append(dropped, cb.data[cb.tail])
+		if onEvicted != nil {
+			onEvicted(cb.data[cb.tail])
+		}
 		cb.currentSize -= int64(cb.data[cb.tail].Size)
 		cb.data[cb.tail] = cb.zero
 		cb.tail = (cb.tail + 1) % cb.capacity
@@ -54,7 +56,6 @@ func (cb *BoundedCircularBuffer[T]) Push(item Item[T]) []Item[T] {
 	cb.currentSize += int64(item.Size)
 	cb.head = (cb.head + 1) % cb.capacity
 	cb.count++
-	return dropped
 }
 
 func (cb *BoundedCircularBuffer[T]) Pop() (Item[T], error) {

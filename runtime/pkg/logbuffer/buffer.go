@@ -17,13 +17,13 @@ import (
 var ErrWatchLogsOverflow = errors.New("log watcher overflow: matching log entries were dropped because the client fell behind; rerun without --follow to retrieve the buffered logs")
 
 // logWatcher tracks a single WatchLogs subscriber. seen is the seq cursor up to
-// which the watcher has copied entries, and missed counts matching entries that
-// were evicted from messages before the watcher could read them.
+// which the watcher has copied entries, and overflowed records whether a
+// matching entry was evicted from messages before the watcher could read it.
 type logWatcher struct {
-	wake   chan struct{}
-	minLvl runtimev1.LogLevel
-	seen   uint64
-	missed uint64
+	wake       chan struct{}
+	minLvl     runtimev1.LogLevel
+	seen       uint64
+	overflowed bool
 }
 
 type Buffer struct {
@@ -58,20 +58,23 @@ func (b *Buffer) AddEntry(lvl runtimev1.LogLevel, t time.Time, msg, payload stri
 
 	// Retained entries are always the newest messages.Count() seqs, so the
 	// entries evicted by this push are the next dropped items in seq order.
-	preCount := b.messages.Count()
-	evicted := b.messages.Push(bufferutil.Item[*runtimev1.Log]{
-		Value: message,
-		Size:  len(payload) + len(msg) + 8 + 12, // enum size (assuming upper bound for 64 bits system) + proto Timestamp size
-	})
-	firstEvictedSeq := b.seq - uint64(preCount) + 1
-	for i, item := range evicted {
-		evictedSeq := firstEvictedSeq + uint64(i)
-		for _, client := range b.clients {
-			if evictedSeq > client.seen && item.Value.Level >= client.minLvl {
-				client.missed++
+	// Passing nil when there are no watchers avoids collecting evicted items.
+	var onEvicted func(item bufferutil.Item[*runtimev1.Log])
+	if len(b.clients) > 0 {
+		evictedSeq := b.seq - uint64(b.messages.Count()) + 1
+		onEvicted = func(item bufferutil.Item[*runtimev1.Log]) {
+			for _, client := range b.clients {
+				if evictedSeq > client.seen && item.Value.Level >= client.minLvl {
+					client.overflowed = true
+				}
 			}
+			evictedSeq++
 		}
 	}
+	b.messages.Push(bufferutil.Item[*runtimev1.Log]{
+		Value: message,
+		Size:  len(payload) + len(msg) + 8 + 12, // enum size (assuming upper bound for 64 bits system) + proto Timestamp size
+	}, onEvicted)
 
 	b.seq++
 
@@ -103,8 +106,11 @@ func (b *Buffer) WatchLogs(ctx context.Context, fn LogCallback, minLvl runtimev1
 		// Entries evicted from messages before we read them are skipped.
 		var batch []*runtimev1.Log
 		b.mu.RLock()
-		if client.missed > 0 {
+		if client.overflowed {
 			b.mu.RUnlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			return ErrWatchLogsOverflow
 		}
 		b.messages.Iterate(func(item bufferutil.Item[*runtimev1.Log]) {
